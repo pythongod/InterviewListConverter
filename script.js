@@ -95,6 +95,10 @@ if (typeof systemThemeMediaQuery.addEventListener === 'function') {
 
 const MICROSOFT_GRAPH_SCOPES = ['User.Read', 'Calendars.Read'];
 const MICROSOFT_GRAPH_STORAGE_KEY = 'm365GraphConfig';
+const MICROSOFT_GRAPH_BASE_URL = 'https://graph.microsoft.com/v1.0';
+const MAX_MICROSOFT_GRAPH_PAGES = 25;
+const MAX_CSV_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB client-side guard
+const SPREADSHEET_FORMULA_PREFIX = /^[=+\-@\t\r]/;
 const m365ClientIdInput = document.getElementById('m365ClientId');
 const m365TenantIdInput = document.getElementById('m365TenantId');
 const m365RedirectUriDisplay = document.getElementById('m365RedirectUri');
@@ -116,6 +120,48 @@ let microsoftAccount = null;
 let microsoftCalendars = [];
 let microsoftMeetings = [];
 let selectedMicrosoftMeetingIds = new Set();
+
+function isValidMicrosoftGuid(value) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value || '');
+}
+
+function isValidMicrosoftClientId(clientId) {
+    return isValidMicrosoftGuid(clientId);
+}
+
+function isValidMicrosoftTenantId(tenantId) {
+    const normalizedTenantId = (tenantId || '').trim().toLowerCase();
+    return ['common', 'organizations', 'consumers'].includes(normalizedTenantId) ||
+        isValidMicrosoftGuid(normalizedTenantId);
+}
+
+function isSafeHttpUrl(url) {
+    try {
+        const parsedUrl = new URL(url);
+        return parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:';
+    } catch (error) {
+        return false;
+    }
+}
+
+/**
+ * Neutralize values that Excel/Sheets treat as formulas when pasted from the clipboard.
+ * Prefixing with a single quote is the standard spreadsheet escaping convention.
+ */
+function sanitizeSpreadsheetCell(value) {
+    const cellValue = value == null ? '' : String(value);
+    if (SPREADSHEET_FORMULA_PREFIX.test(cellValue)) {
+        return `'${cellValue}`;
+    }
+    return cellValue;
+}
+
+function sanitizeSpreadsheetLines(text) {
+    return String(text || '')
+        .split('\n')
+        .map((line) => sanitizeSpreadsheetCell(line))
+        .join('\n');
+}
 
 function getMicrosoftRedirectUri() {
     return `${window.location.origin}${window.location.pathname}`;
@@ -172,8 +218,24 @@ function getMicrosoftGraphConfigFromInputs() {
         clientId,
         tenantId,
         redirectUri: getMicrosoftRedirectUri(),
-        authority: `https://login.microsoftonline.com/${tenantId}`
+        authority: `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}`
     };
+}
+
+function assertValidMicrosoftGraphConfig(config) {
+    if (!config.clientId) {
+        throw new Error('Enter your Azure App Client ID first.');
+    }
+
+    if (!isValidMicrosoftClientId(config.clientId)) {
+        throw new Error('Azure App Client ID must be a valid GUID.');
+    }
+
+    if (!isValidMicrosoftTenantId(config.tenantId)) {
+        throw new Error('Tenant ID must be a GUID or one of: common, organizations, consumers.');
+    }
+
+    return config;
 }
 
 function saveMicrosoftGraphConfig(config) {
@@ -247,11 +309,7 @@ async function ensureMicrosoftClientApp() {
         throw new Error('Microsoft sign-in library is not available.');
     }
 
-    const config = getMicrosoftGraphConfigFromInputs();
-
-    if (!config.clientId) {
-        throw new Error('Enter your Azure App Client ID first.');
-    }
+    const config = assertValidMicrosoftGraphConfig(getMicrosoftGraphConfigFromInputs());
 
     saveMicrosoftGraphConfig(config);
 
@@ -367,8 +425,12 @@ async function acquireMicrosoftGraphToken() {
 }
 
 async function microsoftGraphGet(url) {
+    if (typeof url !== 'string' || !url.startsWith('/')) {
+        throw new Error('Refusing to call Microsoft Graph with an unexpected URL.');
+    }
+
     const accessToken = await acquireMicrosoftGraphToken();
-    const response = await fetch(`https://graph.microsoft.com/v1.0${url}`, {
+    const response = await fetch(`${MICROSOFT_GRAPH_BASE_URL}${url}`, {
         headers: {
             Authorization: `Bearer ${accessToken}`
         }
@@ -388,8 +450,14 @@ async function microsoftGraphGet(url) {
 async function microsoftGraphGetAllPages(url) {
     const collectedValues = [];
     let nextUrl = url;
+    let pageCount = 0;
 
     while (nextUrl) {
+        pageCount += 1;
+        if (pageCount > MAX_MICROSOFT_GRAPH_PAGES) {
+            throw new Error(`Stopped after ${MAX_MICROSOFT_GRAPH_PAGES} Microsoft Graph pages to avoid unbounded loading.`);
+        }
+
         const payload = await microsoftGraphGet(nextUrl);
         collectedValues.push(...(payload.value || []));
         nextUrl = getNextMicrosoftGraphUrl(payload);
@@ -401,14 +469,21 @@ async function microsoftGraphGetAllPages(url) {
 function getNextMicrosoftGraphUrl(payload) {
     const nextLink = payload && payload['@odata.nextLink'];
 
-    if (!nextLink) {
+    if (!nextLink || typeof nextLink !== 'string') {
         return null;
     }
 
-    const graphBaseUrl = 'https://graph.microsoft.com/v1.0';
-    return nextLink.startsWith(graphBaseUrl)
-        ? nextLink.slice(graphBaseUrl.length)
-        : nextLink;
+    if (nextLink.startsWith(MICROSOFT_GRAPH_BASE_URL)) {
+        const relativePath = nextLink.slice(MICROSOFT_GRAPH_BASE_URL.length);
+        return relativePath.startsWith('/') ? relativePath : null;
+    }
+
+    // Only allow already-relative Graph API paths; reject other absolute hosts.
+    if (nextLink.startsWith('/') && !nextLink.startsWith('//')) {
+        return nextLink;
+    }
+
+    return null;
 }
 
 async function loadMicrosoftCalendars() {
@@ -597,7 +672,7 @@ function renderMicrosoftMeetings() {
         content.appendChild(timeRow);
         content.appendChild(detailRow);
 
-        if (meeting.webLink) {
+        if (meeting.webLink && isSafeHttpUrl(meeting.webLink)) {
             const link = document.createElement('a');
             link.href = meeting.webLink;
             link.target = '_blank';
@@ -744,21 +819,24 @@ function initializeMicrosoft365UI() {
 
 // Original Function Definitions
 // Your copyToClipboard function should be using the Clipboard API:
-function copyToClipboard(text) {
+function copyToClipboard(text, options = {}) {
     if (!text) {
         showCopyNotification("Nothing to copy!");
         return;
     }
-    navigator.clipboard.writeText(text).then(() => {
+
+    const textToCopy = options.sanitizeForSpreadsheet === false
+        ? text
+        : sanitizeSpreadsheetLines(text);
+
+    navigator.clipboard.writeText(textToCopy).then(() => {
         showCopyNotification("Copied to clipboard!");
-    }).catch(err => {
-        console.error('Failed to copy text: ', err);
+    }).catch(() => {
         showCopyNotification("Failed to copy! Please check browser permissions.");
     });
 }
 
 function showCopyNotification(message) {
-    console.log('showCopyNotification called with message:', message);
     const notification = document.getElementById('copyNotification');
     if (!notification) return;
 
@@ -841,12 +919,47 @@ function convertTextareaToList() {
     displayNames(names);
 }
 
+function isAllowedCsvUpload(file) {
+    if (!file) {
+        return false;
+    }
+
+    const lowerName = (file.name || '').toLowerCase();
+    const hasCsvExtension = lowerName.endsWith('.csv') || lowerName.endsWith('.tsv') || lowerName.endsWith('.txt');
+    const allowedMimeTypes = new Set([
+        '',
+        'text/csv',
+        'text/plain',
+        'text/tab-separated-values',
+        'application/csv',
+        'application/vnd.ms-excel'
+    ]);
+
+    return hasCsvExtension && allowedMimeTypes.has((file.type || '').toLowerCase());
+}
+
 function handleFile() {
     const fileInput = document.getElementById('csvFile');
-    const file = fileInput.files[0];
+    const file = fileInput && fileInput.files ? fileInput.files[0] : null;
 
     if (!file) {
         showCopyNotification("No file selected!");
+        return;
+    }
+
+    if (!isAllowedCsvUpload(file)) {
+        showCopyNotification("Please upload a .csv, .tsv, or .txt attendance file.");
+        if (fileInput) {
+            fileInput.value = '';
+        }
+        return;
+    }
+
+    if (file.size > MAX_CSV_UPLOAD_BYTES) {
+        showCopyNotification("File is too large. Please upload a file under 2 MB.");
+        if (fileInput) {
+            fileInput.value = '';
+        }
         return;
     }
 
@@ -855,17 +968,60 @@ function handleFile() {
     reader.onload = function(event) {
         const csvData = event.target.result;
         parseCSVtoTextarea(csvData);
-    }
+    };
 
     reader.onerror = function() {
         showCopyNotification("Failed to read file!");
-    }
+    };
 
     reader.readAsText(file);
 }
 
+function detectDelimitedRowSeparator(row) {
+    const tabCount = (row.match(/\t/g) || []).length;
+    if (tabCount > 0) {
+        return '\t';
+    }
+    return ',';
+}
+
+function splitDelimitedRow(row, separator = '\t') {
+    if (separator === '\t') {
+        return row.split('\t');
+    }
+
+    const cells = [];
+    let current = '';
+    let inQuotes = false;
+
+    for (let index = 0; index < row.length; index += 1) {
+        const char = row[index];
+
+        if (char === '"') {
+            if (inQuotes && row[index + 1] === '"') {
+                current += '"';
+                index += 1;
+            } else {
+                inQuotes = !inQuotes;
+            }
+            continue;
+        }
+
+        if (char === separator && !inQuotes) {
+            cells.push(current);
+            current = '';
+            continue;
+        }
+
+        current += char;
+    }
+
+    cells.push(current);
+    return cells;
+}
+
 function getTSVDataRows(data) {
-    const rows = data.split('\n').filter(row => row && row.trim() !== '');
+    const rows = String(data || '').split(/\r?\n/).filter(row => row && row.trim() !== '');
 
     if (rows.length === 0) {
         return [];
@@ -879,14 +1035,14 @@ function getTSVDataRows(data) {
 }
 
 function isLikelyHeaderRow(row) {
-    const cells = row.split('\t').map(cell => cell.trim().toLowerCase());
+    const separator = detectDelimitedRowSeparator(row);
+    const cells = splitDelimitedRow(row, separator).map(cell => cell.trim().toLowerCase().replace(/[:*]/g, ''));
     const firstCell = cells[0] || '';
     const thirdCell = cells[2] || '';
-    const nameKeywords = ['name', 'participant', 'attendee', 'teilnehmer'];
-    const statusKeywords = ['status', 'response', 'antwort'];
+    const nameKeywords = new Set(['name', 'participant', 'attendee', 'teilnehmer', 'full name', 'display name']);
+    const statusKeywords = new Set(['status', 'response', 'antwort', 'response status']);
 
-    return nameKeywords.some(keyword => firstCell.includes(keyword)) ||
-        statusKeywords.some(keyword => thirdCell.includes(keyword));
+    return nameKeywords.has(firstCell) || statusKeywords.has(thirdCell);
 }
 
 function normalizeDelimitedName(name) {
@@ -935,14 +1091,20 @@ function parseCSVtoTextarea(data) {
     const rows = getTSVDataRows(data);
     let names = [];
 
+    if (!textarea) {
+        return;
+    }
+
     if (rows.length === 0) {
         alert("CSV file is empty or contains only a header.");
         textarea.value = ""; // Clear the textarea
         return;
     }
 
+    const separator = detectDelimitedRowSeparator(rows[0]);
+
     for (const row of rows) {
-        const cells = row.split('\t');
+        const cells = splitDelimitedRow(row, separator);
 
         // Assuming names are in the first column and it's not empty/whitespace
         if (cells[0] && cells[0].trim() !== '') {
@@ -951,8 +1113,8 @@ function parseCSVtoTextarea(data) {
     }
 
     if (names.length === 0) {
-        // This can happen if the first column is empty for all data rows, or if the delimiter isn't a tab.
-        alert("No names found in the selected CSV file. Please ensure the file is tab-separated and names are in the first column.");
+        // This can happen if the first column is empty for all data rows, or if the delimiter isn't recognized.
+        alert("No names found in the selected CSV file. Please ensure the file is tab- or comma-separated and names are in the first column.");
         textarea.value = ""; // Clear textarea if no names found
     } else {
         alert(`CSV parsed successfully, ${names.length} names loaded.`);
@@ -1141,7 +1303,9 @@ function normalizeStatusValue(status) {
 }
 
 function statusMatches(status, expectedValue) {
-    return normalizeStatusValue(status) === normalizeStatusValue(expectedValue);
+    const expectedValues = Array.isArray(expectedValue) ? expectedValue : [expectedValue];
+    const normalizedStatus = normalizeStatusValue(status);
+    return expectedValues.some((value) => normalizedStatus === normalizeStatusValue(value));
 }
 
 // Generic filter function
@@ -1150,7 +1314,7 @@ function filterAndDisplayGeneric(data, columnIndex, expectedValue, matchAll = fa
     const filteredNames = []; // Use a generic name
 
     for (const row of rows) {
-        const cells = row.split('\t');
+        const cells = splitDelimitedRow(row, detectDelimitedRowSeparator(row));
 
         // Ensure cells[0] (for name) exists. If not, we can't process this row for a name.
         if (!cells[0] || cells[0].trim() === '') { 
@@ -1184,34 +1348,7 @@ function filterAndDisplayVorbehalt(data) {
 }
 
 function filterAndDisplayDecline(data) {
-    const rows = getTSVDataRows(data);
-    const filteredNames = [];
-
-    for (const row of rows) {
-        const cells = row.split('\t');
-
-        // Ensure cells[0] (for name) exists. If not, we can't process this row for a name.
-        if (!cells[0] || cells[0].trim() === '') { 
-            continue;
-        }
-        
-        // Ensure the cell for the status exists.
-        if (typeof cells[2] === 'undefined') { 
-            continue;
-        }
-
-        // Check for both "Abgesagt" and "Abgelehnt"
-        const status = cells[2];
-        if (statusMatches(status, 'Abgesagt') || statusMatches(status, 'Abgelehnt')) {
-            const name = normalizeDelimitedName(cells[0]);
-
-            // Only push if the name is not empty after potential processing (though trim should handle most)
-            if (name) { 
-                 filteredNames.push(name);
-            }
-        }
-    }
-    displayNames(filteredNames);
+    filterAndDisplayGeneric(data, 2, ['Abgesagt', 'Abgelehnt']);
 }
 
 function filterAndDisplayNoResponse(data) {
@@ -1240,7 +1377,7 @@ function copyAllSorted() {
     const unbekannt = []; // For any other status
 
     for (const row of rows) {
-        const cells = row.split('\t');
+        const cells = splitDelimitedRow(row, detectDelimitedRowSeparator(row));
 
         // Ensure cells[0] (for name) exists. If not, we can't process this row for a name.
         if (!cells[0] || cells[0].trim() === '') { 
@@ -1281,39 +1418,28 @@ function copyAllSorted() {
     keine.sort();
     unbekannt.sort();
 
-    // Build the formatted output
-    let output = "";
-    
-    if (zugesagt.length > 0) {
-        output += `---- Zugesagt (${zugesagt.length}) ----\n`;
-        output += zugesagt.join('\n') + '\n\n';
-    }
-    
-    if (mitVorbehalt.length > 0) {
-        output += `---- Mit Vorbehalt (${mitVorbehalt.length}) ----\n`;
-        output += mitVorbehalt.join('\n') + '\n\n';
-    }
-    
-    if (abgelehnt.length > 0) {
-        output += `---- Abgelehnt (${abgelehnt.length}) ----\n`;
-        output += abgelehnt.join('\n') + '\n\n';
-    }
-    
-    if (keine.length > 0) {
-        output += `---- Keine (${keine.length}) ----\n`;
-        output += keine.join('\n') + '\n\n';
-    }
-    
-    if (unbekannt.length > 0) {
-        output += `---- Unbekannt (${unbekannt.length}) ----\n`;
-        output += unbekannt.join('\n') + '\n\n';
-    }
+    const appendStatusSection = (sections, title, names) => {
+        if (names.length === 0) {
+            return;
+        }
 
-    // Remove trailing newlines
-    output = output.trim();
+        sections.push(`---- ${title} (${names.length}) ----`);
+        sections.push(...names.map(sanitizeSpreadsheetCell));
+        sections.push('');
+    };
+
+    // Build the formatted output with formula-safe name lines
+    const sections = [];
+    appendStatusSection(sections, 'Zugesagt', zugesagt);
+    appendStatusSection(sections, 'Mit Vorbehalt', mitVorbehalt);
+    appendStatusSection(sections, 'Abgelehnt', abgelehnt);
+    appendStatusSection(sections, 'Keine', keine);
+    appendStatusSection(sections, 'Unbekannt', unbekannt);
+
+    const output = sections.join('\n').trim();
     
     if (output) {
-        copyToClipboard(output);
+        copyToClipboard(output, { sanitizeForSpreadsheet: false });
     } else {
         showCopyNotification("No valid data found to copy!");
     }
@@ -1483,10 +1609,14 @@ function convertEmailList() {
 }
 
 function capitalize(str) {
+    if (str == null) {
+        return '';
+    }
+
     // Replace all dots and underscores with a single space.
-    const KATE = str.replace(/[._]/g, ' '); //KATE: temp var name to avoid collision
+    const normalized = String(str).replace(/[._]/g, ' ');
     // Split by spaces, capitalize each word, filter out empty strings from split, join, and trim.
-    return KATE.split(/\s+/) // Split by one or more spaces
+    return normalized.split(/\s+/) // Split by one or more spaces
         .map(word => {
             if (word.length === 0) return '';
             return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
@@ -1500,9 +1630,12 @@ function capitalize(str) {
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         applyThemePreference,
+        assertValidMicrosoftGraphConfig,
         capitalize,
         convertEmailList,
         copyAllSorted,
+        copyToClipboard,
+        detectDelimitedRowSeparator,
         displayNames,
         extractAttendeeNamesFromMeetings,
         filterAndDisplayDecline,
@@ -1511,9 +1644,17 @@ if (typeof module !== 'undefined' && module.exports) {
         getNextThemePreference,
         getStoredThemePreference,
         handleSystemThemeChange,
+        isAllowedCsvUpload,
+        isSafeHttpUrl,
+        isValidMicrosoftClientId,
+        isValidMicrosoftTenantId,
         normalizeMicrosoftAttendeeName,
         normalizeStatusValue,
+        parseCSVtoTextarea,
         persistThemePreference,
+        sanitizeSpreadsheetCell,
+        sanitizeSpreadsheetLines,
+        splitDelimitedRow,
         statusMatches
     };
 }
