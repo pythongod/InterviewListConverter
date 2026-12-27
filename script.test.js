@@ -34,18 +34,23 @@ const scriptModule = require('./script');
 const {
   applyThemePreference,
   assertValidMicrosoftGraphConfig,
+  buildMicrosoftCalendarViewQuery,
   capitalize,
+  collectPagedGraphValues,
   convertEmailList,
   copyAllSorted,
   copyToClipboard,
   detectDelimitedRowSeparator,
+  detectDelimitedSeparator,
   displayNames,
+  extractAttendanceName,
   extractAttendeeNamesFromMeetings,
   filterAndDisplayDecline,
   getNextMicrosoftGraphUrl,
   getStoredThemePreference,
   handleSystemThemeChange,
   isAllowedCsvUpload,
+  isLikelyHeaderRow,
   isSafeHttpUrl,
   isValidMicrosoftClientId,
   isValidMicrosoftTenantId,
@@ -57,6 +62,7 @@ const {
   sanitizeSpreadsheetLines,
   splitDelimitedRow,
   statusMatches,
+  withMicrosoftGraphPageSize,
 } = scriptModule;
 
 // Mock alert
@@ -127,6 +133,47 @@ describe('Microsoft Graph paging', () => {
       '@odata.nextLink': '/me/calendarView?$skiptoken=abc'
     })).toBe('/me/calendarView?$skiptoken=abc');
   });
+
+  test('should request calendarView pages with an explicit $top page size', () => {
+    const query = buildMicrosoftCalendarViewQuery('calendar-1', '2026-01-01T00:00:00Z', '2026-01-31T00:00:00Z');
+    expect(query).toContain('$top=100');
+    expect(query).toContain('/me/calendars/calendar-1/calendarView?');
+    expect(withMicrosoftGraphPageSize('/me/calendars?$select=id')).toBe('/me/calendars?$select=id&$top=100');
+    expect(withMicrosoftGraphPageSize('/me/calendars?$top=50')).toBe('/me/calendars?$top=50');
+  });
+
+  test('should collect every Graph page for a normal calendar and keep fetched rows if the page cap is hit', async () => {
+    const pages = {
+      '/me/calendarView?$top=100': {
+        value: [{ id: 'a' }, { id: 'b' }],
+        '@odata.nextLink': 'https://graph.microsoft.com/v1.0/me/calendarView?$skiptoken=page2'
+      },
+      '/me/calendarView?$skiptoken=page2': {
+        value: [{ id: 'c' }]
+      }
+    };
+
+    const normalCalendar = await collectPagedGraphValues(
+      async (url) => pages[url],
+      '/me/calendarView'
+    );
+    expect(normalCalendar.truncated).toBe(false);
+    expect(normalCalendar.values.map((event) => event.id)).toEqual(['a', 'b', 'c']);
+
+    let fetchCount = 0;
+    const cappedCalendar = await collectPagedGraphValues(async () => {
+      fetchCount += 1;
+      return {
+        value: [{ id: `meeting-${fetchCount}` }],
+        '@odata.nextLink': `https://graph.microsoft.com/v1.0/me/calendarView?$skiptoken=${fetchCount}`
+      };
+    }, '/me/calendarView?$top=100');
+
+    expect(cappedCalendar.truncated).toBe(true);
+    expect(cappedCalendar.values).toHaveLength(25);
+    expect(cappedCalendar.values[0].id).toBe('meeting-1');
+    expect(cappedCalendar.values[24].id).toBe('meeting-25');
+  });
 });
 
 describe('Microsoft Graph config validation', () => {
@@ -136,6 +183,18 @@ describe('Microsoft Graph config validation', () => {
     expect(isValidMicrosoftTenantId('11111111-2222-3333-4444-555555555555')).toBe(true);
     expect(isValidMicrosoftClientId('not-a-guid')).toBe(false);
     expect(isValidMicrosoftTenantId('evil.com/tenant')).toBe(false);
+  });
+
+  test('should accept Microsoft tenant domains such as contoso.onmicrosoft.com', () => {
+    expect(isValidMicrosoftTenantId('contoso.onmicrosoft.com')).toBe(true);
+    expect(isValidMicrosoftTenantId('Contoso.OnMicrosoft.com')).toBe(true);
+    expect(isValidMicrosoftTenantId('contoso.com')).toBe(true);
+    expect(isValidMicrosoftTenantId('../evil')).toBe(false);
+    expect(isValidMicrosoftTenantId('https://login.microsoftonline.com/contoso.onmicrosoft.com')).toBe(false);
+    expect(() => assertValidMicrosoftGraphConfig({
+      clientId: '11111111-2222-3333-4444-555555555555',
+      tenantId: 'contoso.onmicrosoft.com'
+    })).not.toThrow();
   });
 
   test('should reject incomplete or malformed Graph configs', () => {
@@ -206,6 +265,54 @@ describe('CSV upload parsing helpers', () => {
     parseCSVtoTextarea('Name,Join Time\n"Doe, John",09:00\nJane Smith,09:01');
 
     expect(document.getElementById('inputTextarea').value).toBe('Doe, John\nJane Smith');
+  });
+
+  test('should detect tabs across multi-section Teams reports that start with 1. Summary', () => {
+    const teamsReport = [
+      '1. Summary',
+      'Meeting title\tWeekly standup',
+      'Attended participants\t2',
+      '',
+      '2. Participants',
+      'Full Name\tJoin Time\tLeave Time',
+      'Doe, John\t09:00\t09:30',
+      'Jane Smith\t09:01\t09:31'
+    ].join('\n');
+
+    expect(detectDelimitedRowSeparator('1. Summary')).toBe(',');
+    expect(detectDelimitedSeparator(teamsReport)).toBe('\t');
+
+    document.body.innerHTML = '<textarea id="inputTextarea"></textarea>';
+    parseCSVtoTextarea(teamsReport);
+    expect(document.getElementById('inputTextarea').value).toBe('Doe, John\nJane Smith');
+  });
+
+  test('should skip German and English Teams attendance header rows', () => {
+    expect(isLikelyHeaderRow('Vollständiger Name,Beitrittszeit', ',')).toBe(true);
+    expect(isLikelyHeaderRow('Vollständiger Name\tBeitrittszeit', '\t')).toBe(true);
+    expect(isLikelyHeaderRow('Full Name\tJoin Time', '\t')).toBe(true);
+    expect(isLikelyHeaderRow('Nameless\tJoined', '\t')).toBe(false);
+
+    document.body.innerHTML = '<textarea id="inputTextarea"></textarea>';
+    parseCSVtoTextarea('Vollständiger Name,Beitrittszeit\n"Mustermann, Max",09:00\n"Schmidt, Anna",09:01');
+    expect(document.getElementById('inputTextarea').value).toBe('Mustermann, Max\nSchmidt, Anna');
+
+    parseCSVtoTextarea('Vollständiger Name\tBeitrittszeit\nMustermann, Max\t09:00\nSchmidt, Anna\t09:01');
+    expect(document.getElementById('inputTextarea').value).toBe('Mustermann, Max\nSchmidt, Anna');
+  });
+
+  test('should keep unquoted Last, First names when parsing comma-separated rows', () => {
+    expect(extractAttendanceName(['Doe', ' John', '09:00'], ',')).toBe('Doe, John');
+    expect(extractAttendanceName(['Doe', 'John', 'Abgelehnt'], ',')).toBe('Doe, John');
+    expect(extractAttendanceName(['Jane Smith', '09:01'], ',')).toBe('Jane Smith');
+    expect(extractAttendanceName(['Doe, John', '09:00'], ',')).toBe('Doe, John');
+
+    document.body.innerHTML = '<textarea id="inputTextarea"></textarea>';
+    parseCSVtoTextarea('Name,Join Time\nDoe, John,09:00\nSmith, Jane,09:01');
+    expect(document.getElementById('inputTextarea').value).toBe('Doe, John\nSmith, Jane');
+
+    parseCSVtoTextarea('Lastname, First\nLastename, Second\nLastename, Thrid');
+    expect(document.getElementById('inputTextarea').value).toBe('Lastname, First\nLastename, Second\nLastename, Thrid');
   });
 });
 
@@ -585,6 +692,16 @@ describe('filterAndDisplayDecline', () => {
     expect(resultList.children.length).toBe(1);
     expect(resultList.innerHTML).toContain('John Doe');
   });
+
+  test('should keep unquoted Last, First names in comma-separated decline filters', () => {
+    const csvData = 'Name,OtherData,Status\nDoe, John,Abgelehnt\nSmith, Jane,Mit Vorbehalt';
+
+    filterAndDisplayDecline(csvData);
+
+    const resultList = document.getElementById('resultList');
+    expect(resultList.children.length).toBe(1);
+    expect(resultList.innerHTML).toContain('John Doe');
+  });
 });
 
 describe('status normalization', () => {
@@ -742,5 +859,36 @@ describe('copyAllSorted', () => {
     expect(copiedText).toContain('---- Abgelehnt (1) ----');
     expect(copiedText).toContain('Alice Alpha');
     expect(copiedText).toContain('John Doe');
+  });
+
+  test('should sanitize Copy ALL sorted section headers and formula-like names', () => {
+    const tsvData = 'Name\tOtherData\tStatus\n=HYPERLINK\tSomeData\tZugesagt\nAlpha, Alice\tSomeData\tZugesagt';
+
+    mockGetElementById.mockImplementation((id) => {
+      if (id === 'inputZugesagtData') {
+        return { value: tsvData };
+      }
+      if (id === 'copyNotification') {
+        return {
+          textContent: '',
+          style: { display: 'none' },
+          setAttribute: jest.fn()
+        };
+      }
+      return null;
+    });
+
+    const mockWriteText = jest.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', {
+      writable: true,
+      value: { writeText: mockWriteText }
+    });
+
+    copyAllSorted();
+
+    const copiedText = mockWriteText.mock.calls[0][0];
+    expect(copiedText.split('\n')[0]).toBe("'---- Zugesagt (2) ----");
+    expect(copiedText).toContain("'=HYPERLINK");
+    expect(copiedText).toContain('Alice Alpha');
   });
 });
