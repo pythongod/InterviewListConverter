@@ -95,6 +95,11 @@ if (typeof systemThemeMediaQuery.addEventListener === 'function') {
 
 const MICROSOFT_GRAPH_SCOPES = ['User.Read', 'Calendars.Read'];
 const MICROSOFT_GRAPH_STORAGE_KEY = 'm365GraphConfig';
+const MICROSOFT_GRAPH_BASE_URL = 'https://graph.microsoft.com/v1.0';
+const MAX_MICROSOFT_GRAPH_PAGES = 25;
+const MICROSOFT_GRAPH_PAGE_SIZE = 100; // calendarView default is 10; max $top is 1000
+const MAX_CSV_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB client-side guard
+const SPREADSHEET_FORMULA_PREFIX = /^[=+\-@\t\r]/;
 const m365ClientIdInput = document.getElementById('m365ClientId');
 const m365TenantIdInput = document.getElementById('m365TenantId');
 const m365RedirectUriDisplay = document.getElementById('m365RedirectUri');
@@ -116,6 +121,61 @@ let microsoftAccount = null;
 let microsoftCalendars = [];
 let microsoftMeetings = [];
 let selectedMicrosoftMeetingIds = new Set();
+
+function isValidMicrosoftGuid(value) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value || '');
+}
+
+function isValidMicrosoftClientId(clientId) {
+    return isValidMicrosoftGuid(clientId);
+}
+
+function isValidMicrosoftTenantDomain(tenantDomain) {
+    const normalizedDomain = (tenantDomain || '').trim().toLowerCase();
+
+    if (!normalizedDomain || normalizedDomain.length > 253) {
+        return false;
+    }
+
+    // Tenant domains are DNS hostnames such as contoso.onmicrosoft.com.
+    // Reject paths, ports, and other authority-injection characters.
+    return /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(normalizedDomain);
+}
+
+function isValidMicrosoftTenantId(tenantId) {
+    const normalizedTenantId = (tenantId || '').trim().toLowerCase();
+    return ['common', 'organizations', 'consumers'].includes(normalizedTenantId) ||
+        isValidMicrosoftGuid(normalizedTenantId) ||
+        isValidMicrosoftTenantDomain(normalizedTenantId);
+}
+
+function isSafeHttpUrl(url) {
+    try {
+        const parsedUrl = new URL(url);
+        return parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:';
+    } catch (error) {
+        return false;
+    }
+}
+
+/**
+ * Neutralize values that Excel/Sheets treat as formulas when pasted from the clipboard.
+ * Prefixing with a single quote is the standard spreadsheet escaping convention.
+ */
+function sanitizeSpreadsheetCell(value) {
+    const cellValue = value == null ? '' : String(value);
+    if (SPREADSHEET_FORMULA_PREFIX.test(cellValue)) {
+        return `'${cellValue}`;
+    }
+    return cellValue;
+}
+
+function sanitizeSpreadsheetLines(text) {
+    return String(text || '')
+        .split('\n')
+        .map((line) => sanitizeSpreadsheetCell(line))
+        .join('\n');
+}
 
 function getMicrosoftRedirectUri() {
     return `${window.location.origin}${window.location.pathname}`;
@@ -172,8 +232,24 @@ function getMicrosoftGraphConfigFromInputs() {
         clientId,
         tenantId,
         redirectUri: getMicrosoftRedirectUri(),
-        authority: `https://login.microsoftonline.com/${tenantId}`
+        authority: `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}`
     };
+}
+
+function assertValidMicrosoftGraphConfig(config) {
+    if (!config.clientId) {
+        throw new Error('Enter your Azure App Client ID first.');
+    }
+
+    if (!isValidMicrosoftClientId(config.clientId)) {
+        throw new Error('Azure App Client ID must be a valid GUID.');
+    }
+
+    if (!isValidMicrosoftTenantId(config.tenantId)) {
+        throw new Error('Tenant ID must be a GUID, a tenant domain such as contoso.onmicrosoft.com, or one of: common, organizations, consumers.');
+    }
+
+    return config;
 }
 
 function saveMicrosoftGraphConfig(config) {
@@ -247,11 +323,7 @@ async function ensureMicrosoftClientApp() {
         throw new Error('Microsoft sign-in library is not available.');
     }
 
-    const config = getMicrosoftGraphConfigFromInputs();
-
-    if (!config.clientId) {
-        throw new Error('Enter your Azure App Client ID first.');
-    }
+    const config = assertValidMicrosoftGraphConfig(getMicrosoftGraphConfigFromInputs());
 
     saveMicrosoftGraphConfig(config);
 
@@ -367,8 +439,12 @@ async function acquireMicrosoftGraphToken() {
 }
 
 async function microsoftGraphGet(url) {
+    if (typeof url !== 'string' || !url.startsWith('/')) {
+        throw new Error('Refusing to call Microsoft Graph with an unexpected URL.');
+    }
+
     const accessToken = await acquireMicrosoftGraphToken();
-    const response = await fetch(`https://graph.microsoft.com/v1.0${url}`, {
+    const response = await fetch(`${MICROSOFT_GRAPH_BASE_URL}${url}`, {
         headers: {
             Authorization: `Bearer ${accessToken}`
         }
@@ -385,30 +461,69 @@ async function microsoftGraphGet(url) {
     return response.json();
 }
 
-async function microsoftGraphGetAllPages(url) {
-    const collectedValues = [];
-    let nextUrl = url;
+function withMicrosoftGraphPageSize(url, pageSize = MICROSOFT_GRAPH_PAGE_SIZE) {
+    if (typeof url !== 'string' || !url) {
+        return url;
+    }
+
+    if (/[?&]\$top=/i.test(url)) {
+        return url;
+    }
+
+    return `${url}${url.includes('?') ? '&' : '?'}$top=${pageSize}`;
+}
+
+function buildMicrosoftCalendarViewQuery(calendarId, startDateTime, endDateTime) {
+    return withMicrosoftGraphPageSize(
+        `/me/calendars/${encodeURIComponent(calendarId)}/calendarView?$select=id,subject,start,end,location,organizer,attendees,webLink&$orderby=start/dateTime&startDateTime=${encodeURIComponent(startDateTime)}&endDateTime=${encodeURIComponent(endDateTime)}`
+    );
+}
+
+async function collectPagedGraphValues(fetchPage, initialUrl) {
+    const values = [];
+    let nextUrl = withMicrosoftGraphPageSize(initialUrl);
+    let pageCount = 0;
+    let truncated = false;
 
     while (nextUrl) {
-        const payload = await microsoftGraphGet(nextUrl);
-        collectedValues.push(...(payload.value || []));
+        pageCount += 1;
+        if (pageCount > MAX_MICROSOFT_GRAPH_PAGES) {
+            // Keep meetings already fetched instead of discarding the batch.
+            truncated = true;
+            break;
+        }
+
+        const payload = await fetchPage(nextUrl);
+        values.push(...(payload && payload.value ? payload.value : []));
         nextUrl = getNextMicrosoftGraphUrl(payload);
     }
 
-    return collectedValues;
+    return { values, truncated };
+}
+
+async function microsoftGraphGetAllPages(url) {
+    const { values } = await collectPagedGraphValues(microsoftGraphGet, url);
+    return values;
 }
 
 function getNextMicrosoftGraphUrl(payload) {
     const nextLink = payload && payload['@odata.nextLink'];
 
-    if (!nextLink) {
+    if (!nextLink || typeof nextLink !== 'string') {
         return null;
     }
 
-    const graphBaseUrl = 'https://graph.microsoft.com/v1.0';
-    return nextLink.startsWith(graphBaseUrl)
-        ? nextLink.slice(graphBaseUrl.length)
-        : nextLink;
+    if (nextLink.startsWith(MICROSOFT_GRAPH_BASE_URL)) {
+        const relativePath = nextLink.slice(MICROSOFT_GRAPH_BASE_URL.length);
+        return relativePath.startsWith('/') ? relativePath : null;
+    }
+
+    // Only allow already-relative Graph API paths; reject other absolute hosts.
+    if (nextLink.startsWith('/') && !nextLink.startsWith('//')) {
+        return nextLink;
+    }
+
+    return null;
 }
 
 async function loadMicrosoftCalendars() {
@@ -479,11 +594,14 @@ async function loadMicrosoftMeetings() {
 
         const { startDateTime, endDateTime } = getMicrosoftMeetingDateRange();
         updateMicrosoftStatus('Loading meetings...');
-        const query = `/me/calendars/${encodeURIComponent(calendarId)}/calendarView?$select=id,subject,start,end,location,organizer,attendees,webLink&$orderby=start/dateTime&startDateTime=${encodeURIComponent(startDateTime)}&endDateTime=${encodeURIComponent(endDateTime)}`;
-        microsoftMeetings = await microsoftGraphGetAllPages(query);
+        const query = buildMicrosoftCalendarViewQuery(calendarId, startDateTime, endDateTime);
+        const pageResult = await collectPagedGraphValues(microsoftGraphGet, query);
+        microsoftMeetings = pageResult.values;
         selectedMicrosoftMeetingIds = new Set();
         renderMicrosoftMeetings();
-        updateMicrosoftStatus(`Loaded ${microsoftMeetings.length} meetings from Microsoft 365.`);
+        updateMicrosoftStatus(pageResult.truncated
+            ? `Loaded ${microsoftMeetings.length} meetings from Microsoft 365. Stopped after ${MAX_MICROSOFT_GRAPH_PAGES} pages.`
+            : `Loaded ${microsoftMeetings.length} meetings from Microsoft 365.`);
     } catch (error) {
         updateMicrosoftStatus(error.message || 'Failed to load meetings.', true);
     }
@@ -597,7 +715,7 @@ function renderMicrosoftMeetings() {
         content.appendChild(timeRow);
         content.appendChild(detailRow);
 
-        if (meeting.webLink) {
+        if (meeting.webLink && isSafeHttpUrl(meeting.webLink)) {
             const link = document.createElement('a');
             link.href = meeting.webLink;
             link.target = '_blank';
@@ -744,21 +862,24 @@ function initializeMicrosoft365UI() {
 
 // Original Function Definitions
 // Your copyToClipboard function should be using the Clipboard API:
-function copyToClipboard(text) {
+function copyToClipboard(text, options = {}) {
     if (!text) {
         showCopyNotification("Nothing to copy!");
         return;
     }
-    navigator.clipboard.writeText(text).then(() => {
+
+    const textToCopy = options.sanitizeForSpreadsheet === false
+        ? text
+        : sanitizeSpreadsheetLines(text);
+
+    navigator.clipboard.writeText(textToCopy).then(() => {
         showCopyNotification("Copied to clipboard!");
-    }).catch(err => {
-        console.error('Failed to copy text: ', err);
+    }).catch(() => {
         showCopyNotification("Failed to copy! Please check browser permissions.");
     });
 }
 
 function showCopyNotification(message) {
-    console.log('showCopyNotification called with message:', message);
     const notification = document.getElementById('copyNotification');
     if (!notification) return;
 
@@ -841,12 +962,47 @@ function convertTextareaToList() {
     displayNames(names);
 }
 
+function isAllowedCsvUpload(file) {
+    if (!file) {
+        return false;
+    }
+
+    const lowerName = (file.name || '').toLowerCase();
+    const hasCsvExtension = lowerName.endsWith('.csv') || lowerName.endsWith('.tsv') || lowerName.endsWith('.txt');
+    const allowedMimeTypes = new Set([
+        '',
+        'text/csv',
+        'text/plain',
+        'text/tab-separated-values',
+        'application/csv',
+        'application/vnd.ms-excel'
+    ]);
+
+    return hasCsvExtension && allowedMimeTypes.has((file.type || '').toLowerCase());
+}
+
 function handleFile() {
     const fileInput = document.getElementById('csvFile');
-    const file = fileInput.files[0];
+    const file = fileInput && fileInput.files ? fileInput.files[0] : null;
 
     if (!file) {
         showCopyNotification("No file selected!");
+        return;
+    }
+
+    if (!isAllowedCsvUpload(file)) {
+        showCopyNotification("Please upload a .csv, .tsv, or .txt attendance file.");
+        if (fileInput) {
+            fileInput.value = '';
+        }
+        return;
+    }
+
+    if (file.size > MAX_CSV_UPLOAD_BYTES) {
+        showCopyNotification("File is too large. Please upload a file under 2 MB.");
+        if (fileInput) {
+            fileInput.value = '';
+        }
         return;
     }
 
@@ -855,38 +1011,263 @@ function handleFile() {
     reader.onload = function(event) {
         const csvData = event.target.result;
         parseCSVtoTextarea(csvData);
-    }
+    };
 
     reader.onerror = function() {
         showCopyNotification("Failed to read file!");
-    }
+    };
 
     reader.readAsText(file);
 }
 
+function detectDelimitedRowSeparator(row) {
+    const tabCount = (String(row || '').match(/\t/g) || []).length;
+    if (tabCount > 0) {
+        return '\t';
+    }
+    return ',';
+}
+
+function splitAttendanceRows(data) {
+    return String(data || '')
+        .replace(/^\uFEFF/, '')
+        .split(/\r?\n/)
+        .filter(row => row && row.trim() !== '');
+}
+
+function detectDelimitedSeparator(data) {
+    const rows = Array.isArray(data) ? data : splitAttendanceRows(data);
+    let tabRows = 0;
+    let commaRows = 0;
+
+    for (const row of rows) {
+        if (String(row).includes('\t')) {
+            tabRows += 1;
+        } else if (String(row).includes(',')) {
+            commaRows += 1;
+        }
+    }
+
+    // Teams attendance reports are typically tab-separated even when the first
+    // line is a section title such as "1. Summary" with no delimiter.
+    if (tabRows > 0) {
+        return '\t';
+    }
+
+    if (commaRows > 0) {
+        return ',';
+    }
+
+    return '\t';
+}
+
+function splitDelimitedRow(row, separator = '\t') {
+    if (separator === '\t') {
+        return row.split('\t');
+    }
+
+    const cells = [];
+    let current = '';
+    let inQuotes = false;
+
+    for (let index = 0; index < row.length; index += 1) {
+        const char = row[index];
+
+        if (char === '"') {
+            if (inQuotes && row[index + 1] === '"') {
+                current += '"';
+                index += 1;
+            } else {
+                inQuotes = !inQuotes;
+            }
+            continue;
+        }
+
+        if (char === separator && !inQuotes) {
+            cells.push(current);
+            current = '';
+            continue;
+        }
+
+        current += char;
+    }
+
+    cells.push(current);
+    return cells;
+}
+
+function normalizeHeaderCell(cell) {
+    return String(cell || '').trim().toLowerCase().replace(/[:*]/g, '');
+}
+
+const NAME_HEADER_TOKENS = new Set([
+    'name',
+    'participant',
+    'attendee',
+    'teilnehmer',
+    'full name',
+    'display name',
+    'participant name',
+    'attendee name',
+    'vollständiger name',
+    'vollstaendiger name',
+    'teilnehmername',
+    'name des teilnehmers'
+]);
+const STATUS_HEADER_TOKENS = new Set(['status', 'response', 'antwort', 'response status']);
+const ATTENDANCE_COLUMN_HEADERS = new Set([
+    'join time',
+    'leave time',
+    'duration',
+    'email',
+    'e-mail',
+    'role',
+    'rolle',
+    'beitrittszeit',
+    'austrittszeit',
+    'zeit des verlassens',
+    'dauer',
+    'upn',
+    'participant id (upn)'
+]);
+const ATTENDANCE_SUMMARY_LABELS = new Set([
+    'meeting title',
+    'attended participants',
+    'start time',
+    'end time',
+    'meeting duration',
+    'average attendance time',
+    'besprechungstitel',
+    'teilnehmer mit anwesenheit',
+    'startzeit',
+    'endzeit',
+    'besprechungsdauer',
+    'durchschnittliche anwesenheitsdauer',
+    'zusammenfassung',
+    'summary',
+    'participants',
+    'teilnehmer'
+]);
+
 function getTSVDataRows(data) {
-    const rows = data.split('\n').filter(row => row && row.trim() !== '');
+    const rows = splitAttendanceRows(data);
 
     if (rows.length === 0) {
         return [];
     }
 
-    if (isLikelyHeaderRow(rows[0])) {
-        return rows.slice(1);
-    }
-
-    return rows;
+    const separator = detectDelimitedSeparator(rows);
+    return rows.filter(row => !shouldSkipAttendanceMetadataRow(row, separator));
 }
 
-function isLikelyHeaderRow(row) {
-    const cells = row.split('\t').map(cell => cell.trim().toLowerCase());
+function isLikelyHeaderRow(row, separator = detectDelimitedRowSeparator(row)) {
+    const cells = splitDelimitedRow(row, separator).map(normalizeHeaderCell);
     const firstCell = cells[0] || '';
     const thirdCell = cells[2] || '';
-    const nameKeywords = ['name', 'participant', 'attendee', 'teilnehmer'];
-    const statusKeywords = ['status', 'response', 'antwort'];
 
-    return nameKeywords.some(keyword => firstCell.includes(keyword)) ||
-        statusKeywords.some(keyword => thirdCell.includes(keyword));
+    if (NAME_HEADER_TOKENS.has(firstCell) || STATUS_HEADER_TOKENS.has(thirdCell)) {
+        return true;
+    }
+
+    const headerHits = cells.filter(cell =>
+        NAME_HEADER_TOKENS.has(cell) ||
+        STATUS_HEADER_TOKENS.has(cell) ||
+        ATTENDANCE_COLUMN_HEADERS.has(cell)
+    ).length;
+
+    return headerHits >= 2;
+}
+
+function isAttendanceSectionTitleRow(row) {
+    const trimmed = String(row || '').trim();
+    if (!trimmed) {
+        return false;
+    }
+
+    // "1. Summary", "2. Participants", "1. Zusammenfassung", "2. Teilnehmer"
+    if (/^\d+\.\s+\S/.test(trimmed) && !trimmed.includes('\t')) {
+        return true;
+    }
+
+    return ATTENDANCE_SUMMARY_LABELS.has(normalizeHeaderCell(trimmed));
+}
+
+function shouldSkipAttendanceMetadataRow(row, separator) {
+    if (isAttendanceSectionTitleRow(row) || isLikelyHeaderRow(row, separator)) {
+        return true;
+    }
+
+    const cells = splitDelimitedRow(row, separator).map(normalizeHeaderCell);
+    return ATTENDANCE_SUMMARY_LABELS.has(cells[0] || '');
+}
+
+const ATTENDANCE_TRAILING_TOKENS = new Set([
+    'zugesagt',
+    'mit vorbehalt',
+    'abgesagt',
+    'abgelehnt',
+    'keine',
+    'accepted',
+    'declined',
+    'tentative',
+    'organizer',
+    'presenter',
+    'attendee',
+    'organisator',
+    'referent'
+]);
+
+function looksLikeNamePart(value) {
+    const text = String(value || '').trim();
+    if (!text || text.includes('@') || /\d/.test(text) || /[:/]/.test(text)) {
+        return false;
+    }
+
+    return /^[\p{L}][\p{L}\s.'’-]*$/u.test(text);
+}
+
+function looksLikeAttendanceTrailingCell(value) {
+    const text = String(value || '').trim();
+    if (!text) {
+        return true;
+    }
+
+    if (!looksLikeNamePart(text)) {
+        return true;
+    }
+
+    return ATTENDANCE_TRAILING_TOKENS.has(normalizeHeaderCell(text));
+}
+
+function extractAttendanceName(cells, separator) {
+    if (!cells || cells.length === 0) {
+        return '';
+    }
+
+    const firstCell = String(cells[0] || '').trim();
+    if (!firstCell) {
+        return '';
+    }
+
+    if (separator !== ',') {
+        return firstCell;
+    }
+
+    // Quoted "Last, First" is already a single CSV field.
+    if (firstCell.includes(',')) {
+        return firstCell;
+    }
+
+    const secondCell = String(cells[1] || '').trim();
+    if (cells.length >= 2 && looksLikeNamePart(firstCell) && looksLikeNamePart(secondCell)) {
+        const trailingCells = cells.slice(2);
+        // Unquoted Last, First either as the whole row or followed by times/status columns.
+        if (trailingCells.length === 0 || trailingCells.some(looksLikeAttendanceTrailingCell)) {
+            return `${firstCell}, ${secondCell}`;
+        }
+    }
+
+    return firstCell;
 }
 
 function normalizeDelimitedName(name) {
@@ -935,24 +1316,31 @@ function parseCSVtoTextarea(data) {
     const rows = getTSVDataRows(data);
     let names = [];
 
+    if (!textarea) {
+        return;
+    }
+
     if (rows.length === 0) {
         alert("CSV file is empty or contains only a header.");
         textarea.value = ""; // Clear the textarea
         return;
     }
 
+    const separator = detectDelimitedSeparator(splitAttendanceRows(data));
+
     for (const row of rows) {
-        const cells = row.split('\t');
+        const cells = splitDelimitedRow(row, separator);
+        const name = extractAttendanceName(cells, separator);
 
         // Assuming names are in the first column and it's not empty/whitespace
-        if (cells[0] && cells[0].trim() !== '') {
-            names.push(cells[0].trim());
+        if (name) {
+            names.push(name);
         }
     }
 
     if (names.length === 0) {
-        // This can happen if the first column is empty for all data rows, or if the delimiter isn't a tab.
-        alert("No names found in the selected CSV file. Please ensure the file is tab-separated and names are in the first column.");
+        // This can happen if the first column is empty for all data rows, or if the delimiter isn't recognized.
+        alert("No names found in the selected CSV file. Please ensure the file is tab- or comma-separated and names are in the first column.");
         textarea.value = ""; // Clear textarea if no names found
     } else {
         alert(`CSV parsed successfully, ${names.length} names loaded.`);
@@ -1141,19 +1529,23 @@ function normalizeStatusValue(status) {
 }
 
 function statusMatches(status, expectedValue) {
-    return normalizeStatusValue(status) === normalizeStatusValue(expectedValue);
+    const expectedValues = Array.isArray(expectedValue) ? expectedValue : [expectedValue];
+    const normalizedStatus = normalizeStatusValue(status);
+    return expectedValues.some((value) => normalizedStatus === normalizeStatusValue(value));
 }
 
 // Generic filter function
 function filterAndDisplayGeneric(data, columnIndex, expectedValue, matchAll = false) {
     const rows = getTSVDataRows(data);
+    const separator = detectDelimitedSeparator(data);
     const filteredNames = []; // Use a generic name
 
     for (const row of rows) {
-        const cells = row.split('\t');
+        const cells = splitDelimitedRow(row, separator);
+        const rawName = extractAttendanceName(cells, separator);
 
         // Ensure cells[0] (for name) exists. If not, we can't process this row for a name.
-        if (!cells[0] || cells[0].trim() === '') { 
+        if (!rawName) { 
             continue;
         }
         
@@ -1163,7 +1555,7 @@ function filterAndDisplayGeneric(data, columnIndex, expectedValue, matchAll = fa
         }
 
         if (matchAll || statusMatches(cells[columnIndex], expectedValue)) {
-            const name = normalizeDelimitedName(cells[0]);
+            const name = normalizeDelimitedName(rawName);
 
             // Only push if the name is not empty after potential processing (though trim should handle most)
             if (name) { 
@@ -1184,34 +1576,7 @@ function filterAndDisplayVorbehalt(data) {
 }
 
 function filterAndDisplayDecline(data) {
-    const rows = getTSVDataRows(data);
-    const filteredNames = [];
-
-    for (const row of rows) {
-        const cells = row.split('\t');
-
-        // Ensure cells[0] (for name) exists. If not, we can't process this row for a name.
-        if (!cells[0] || cells[0].trim() === '') { 
-            continue;
-        }
-        
-        // Ensure the cell for the status exists.
-        if (typeof cells[2] === 'undefined') { 
-            continue;
-        }
-
-        // Check for both "Abgesagt" and "Abgelehnt"
-        const status = cells[2];
-        if (statusMatches(status, 'Abgesagt') || statusMatches(status, 'Abgelehnt')) {
-            const name = normalizeDelimitedName(cells[0]);
-
-            // Only push if the name is not empty after potential processing (though trim should handle most)
-            if (name) { 
-                 filteredNames.push(name);
-            }
-        }
-    }
-    displayNames(filteredNames);
+    filterAndDisplayGeneric(data, 2, ['Abgesagt', 'Abgelehnt']);
 }
 
 function filterAndDisplayNoResponse(data) {
@@ -1231,6 +1596,7 @@ function copyAllSorted() {
     }
 
     const rows = getTSVDataRows(inputData);
+    const separator = detectDelimitedSeparator(inputData);
     
     // Initialize arrays for each status
     const zugesagt = [];
@@ -1240,15 +1606,16 @@ function copyAllSorted() {
     const unbekannt = []; // For any other status
 
     for (const row of rows) {
-        const cells = row.split('\t');
+        const cells = splitDelimitedRow(row, separator);
+        const rawName = extractAttendanceName(cells, separator);
 
         // Ensure cells[0] (for name) exists. If not, we can't process this row for a name.
-        if (!cells[0] || cells[0].trim() === '') { 
+        if (!rawName) { 
             continue;
         }
         
         // Process the name (flip if comma-separated)
-        const name = normalizeDelimitedName(cells[0]);
+        const name = normalizeDelimitedName(rawName);
         
         // Get status, default to 'Unbekannt' if missing
         const status = normalizeStatusValue(cells[2]) || 'unbekannt';
@@ -1281,36 +1648,26 @@ function copyAllSorted() {
     keine.sort();
     unbekannt.sort();
 
-    // Build the formatted output
-    let output = "";
-    
-    if (zugesagt.length > 0) {
-        output += `---- Zugesagt (${zugesagt.length}) ----\n`;
-        output += zugesagt.join('\n') + '\n\n';
-    }
-    
-    if (mitVorbehalt.length > 0) {
-        output += `---- Mit Vorbehalt (${mitVorbehalt.length}) ----\n`;
-        output += mitVorbehalt.join('\n') + '\n\n';
-    }
-    
-    if (abgelehnt.length > 0) {
-        output += `---- Abgelehnt (${abgelehnt.length}) ----\n`;
-        output += abgelehnt.join('\n') + '\n\n';
-    }
-    
-    if (keine.length > 0) {
-        output += `---- Keine (${keine.length}) ----\n`;
-        output += keine.join('\n') + '\n\n';
-    }
-    
-    if (unbekannt.length > 0) {
-        output += `---- Unbekannt (${unbekannt.length}) ----\n`;
-        output += unbekannt.join('\n') + '\n\n';
-    }
+    const appendStatusSection = (sections, title, names) => {
+        if (names.length === 0) {
+            return;
+        }
 
-    // Remove trailing newlines
-    output = output.trim();
+        sections.push(`---- ${title} (${names.length}) ----`);
+        sections.push(...names);
+        sections.push('');
+    };
+
+    // Build the formatted output; copyToClipboard sanitizes every line, including
+    // section headers that start with "-" and would otherwise be treated as formulas.
+    const sections = [];
+    appendStatusSection(sections, 'Zugesagt', zugesagt);
+    appendStatusSection(sections, 'Mit Vorbehalt', mitVorbehalt);
+    appendStatusSection(sections, 'Abgelehnt', abgelehnt);
+    appendStatusSection(sections, 'Keine', keine);
+    appendStatusSection(sections, 'Unbekannt', unbekannt);
+
+    const output = sections.join('\n').trim();
     
     if (output) {
         copyToClipboard(output);
@@ -1483,10 +1840,14 @@ function convertEmailList() {
 }
 
 function capitalize(str) {
+    if (str == null) {
+        return '';
+    }
+
     // Replace all dots and underscores with a single space.
-    const KATE = str.replace(/[._]/g, ' '); //KATE: temp var name to avoid collision
+    const normalized = String(str).replace(/[._]/g, ' ');
     // Split by spaces, capitalize each word, filter out empty strings from split, join, and trim.
-    return KATE.split(/\s+/) // Split by one or more spaces
+    return normalized.split(/\s+/) // Split by one or more spaces
         .map(word => {
             if (word.length === 0) return '';
             return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
@@ -1500,10 +1861,17 @@ function capitalize(str) {
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         applyThemePreference,
+        assertValidMicrosoftGraphConfig,
+        buildMicrosoftCalendarViewQuery,
         capitalize,
+        collectPagedGraphValues,
         convertEmailList,
         copyAllSorted,
+        copyToClipboard,
+        detectDelimitedRowSeparator,
+        detectDelimitedSeparator,
         displayNames,
+        extractAttendanceName,
         extractAttendeeNamesFromMeetings,
         filterAndDisplayDecline,
         getEffectiveTheme,
@@ -1511,10 +1879,20 @@ if (typeof module !== 'undefined' && module.exports) {
         getNextThemePreference,
         getStoredThemePreference,
         handleSystemThemeChange,
+        isAllowedCsvUpload,
+        isLikelyHeaderRow,
+        isSafeHttpUrl,
+        isValidMicrosoftClientId,
+        isValidMicrosoftTenantId,
         normalizeMicrosoftAttendeeName,
         normalizeStatusValue,
+        parseCSVtoTextarea,
         persistThemePreference,
-        statusMatches
+        sanitizeSpreadsheetCell,
+        sanitizeSpreadsheetLines,
+        splitDelimitedRow,
+        statusMatches,
+        withMicrosoftGraphPageSize
     };
 }
 
